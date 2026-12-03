@@ -136,12 +136,11 @@ def load_plate_model(
     weights_file = _resolve_candidate_weights(model_config, root)
 
     if weights_file is None:
-        expected_primary = root / model_config.weights_path
         msg = (
-            f"License plate model weights not found at '{expected_primary}'. "
+            f"License plate model weights not found at '{model_config.weights_path}'. "
             "Place trained or baseline plate weights in models/ before running inference."
         )
-        _logger.warning(msg)
+        _logger.warning("Weights missing (expected '%s').", root / model_config.weights_path)
         return ModelLoadResult(
             status=ModelStatus.WEIGHTS_MISSING,
             model=None,

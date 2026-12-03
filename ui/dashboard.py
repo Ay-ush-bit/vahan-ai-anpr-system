@@ -6,6 +6,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from src.database import DatabaseError
 from src.detection import ModelStatus
 from src.services import RecognitionService
 
@@ -30,7 +31,11 @@ def render_home_dashboard(service: RecognitionService) -> None:
             f"Plate Detector Status: **{model_info.status.value}** — {model_info.message}"
         )
 
-    metrics = service.get_dashboard_metrics(recent_limit=10)
+    try:
+        metrics = service.get_dashboard_metrics(recent_limit=10)
+    except DatabaseError:
+        st.error("Unable to query local detection metrics right now.")
+        return
 
     col1, col2, col3, col4, col5 = st.columns(5)
     col1.metric("Processed Images", metrics.total_processed_images)

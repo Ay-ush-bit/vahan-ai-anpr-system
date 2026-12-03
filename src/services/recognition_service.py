@@ -50,11 +50,13 @@ from src.tracking import (
 from src.utils import (
     AppConfig,
     FileValidationError,
+    PathSecurityError,
     cleanup_file_safely,
     ensure_runtime_directories,
     generate_uuid_filepath,
     get_logger,
     purge_expired_files,
+    resolve_safe_path,
     sanitize_display_filename,
     validate_video_header,
 )
@@ -286,12 +288,34 @@ class RecognitionService:
     ) -> ModelLoadResult:
         """Reload detector weights/device cleanly when settings change."""
         model_cfg = self._config.model
-        if weights_override or device:
+        safe_weights_override: str | None = None
+        if weights_override:
+            try:
+                resolved_override = resolve_safe_path(
+                    self._config.project_root, weights_override
+                )
+                safe_weights_override = resolved_override.relative_to(
+                    self._config.project_root.resolve()
+                ).as_posix()
+            except (PathSecurityError, ValueError) as exc:
+                _logger.warning("Blocked unsafe model reload path: %s", exc)
+                return ModelLoadResult(
+                    status=ModelStatus.LOAD_ERROR,
+                    model=None,
+                    model_name=model_cfg.model_name,
+                    model_version=model_cfg.model_version,
+                    weights_path=None,
+                    weights_sha256=None,
+                    device=model_cfg.device,
+                    message="Blocked invalid model weights path outside project workspace.",
+                )
+
+        if safe_weights_override or device:
             from dataclasses import replace
 
             model_cfg = replace(
                 model_cfg,
-                weights_path=weights_override or model_cfg.weights_path,
+                weights_path=safe_weights_override or model_cfg.weights_path,
                 device=device or model_cfg.device,
             )
             self._config = replace(self._config, model=model_cfg)
@@ -299,12 +323,15 @@ class RecognitionService:
         load_result = load_plate_model(model_cfg, project_root=self._config.project_root)
         self._detector = PlateDetector(load_result=load_result, model_config=model_cfg)
         if load_result.is_ready and load_result.weights_path is not None:
-            self._repository.register_model_metadata(
-                model_name=load_result.model_name,
-                model_version=load_result.model_version,
-                weights_path=load_result.weights_path.name,
-                weights_sha256=load_result.weights_sha256,
-            )
+            try:
+                self._repository.register_model_metadata(
+                    model_name=load_result.model_name,
+                    model_version=load_result.model_version,
+                    weights_path=load_result.weights_path.name,
+                    weights_sha256=load_result.weights_sha256,
+                )
+            except DatabaseError as exc:
+                _logger.warning("Could not persist reloaded model metadata: %s", exc)
         return load_result
 
     def _analyze_crop(
@@ -479,66 +506,100 @@ class RecognitionService:
 
         items: list[PlateRecognitionItem] = []
         draw_labels: list[str] = []
+        created_crop_files: list[Path] = []
 
-        for idx, det in enumerate(batch_det.detections):
-            analyzed = self._analyze_crop(
-                frame_bgr=loaded.image,
-                det=det,
-                min_det_conf=min_det_conf,
-                min_ocr_conf=min_ocr_conf,
-                debug_prefix=f"{batch_uuid[:8]}_{idx}",
-            )
-            crop_file = generate_uuid_filepath(crops_dir, "jpg", prefix=f"crop{idx}")
-            cv2.imwrite(str(crop_file), analyzed.crop_image)
-            rel_crop_path = crop_file.relative_to(root).as_posix()
+        try:
+            for idx, det in enumerate(batch_det.detections):
+                analyzed = self._analyze_crop(
+                    frame_bgr=loaded.image,
+                    det=det,
+                    min_det_conf=min_det_conf,
+                    min_ocr_conf=min_ocr_conf,
+                    debug_prefix=f"{batch_uuid[:8]}_{idx}",
+                )
+                crop_file = generate_uuid_filepath(crops_dir, "jpg", prefix=f"crop{idx}")
+                cv2.imwrite(str(crop_file), analyzed.crop_image)
+                created_crop_files.append(crop_file)
+                rel_crop_path = crop_file.relative_to(root).as_posix()
 
-            elapsed_so_far = (time.perf_counter() - start) * 1000.0
-            saved = self._repository.save_detection(
-                recognized_text=analyzed.validation.normalized_text or None,
-                raw_ocr_text=analyzed.best_ocr.raw_ocr_text,
-                detection_confidence=analyzed.confidence_eval.detection_confidence,
-                ocr_confidence=analyzed.confidence_eval.ocr_confidence,
-                heuristic_quality_score=analyzed.confidence_eval.heuristic_quality_score,
-                validation_status=analyzed.validation.validation_status.value,
-                review_status=analyzed.confidence_eval.recommended_review_status.value,
-                source_type="image",
-                source_filename=safe_name,
-                processing_duration_ms=round(elapsed_so_far, 2),
-                model_version=batch_det.model_version,
-                annotated_image_path=rel_annotated_path,
-                crop_image_path=rel_crop_path,
-                batch_uuid=batch_uuid,
-                duplicate_window_seconds=duplicate_window_seconds,
-            )
-
-            display_text = analyzed.validation.normalized_text or "UNREADABLE"
-            draw_labels.append(f"{display_text} ({det.confidence:.2f})")
-            items.append(
-                PlateRecognitionItem(
-                    detection_id=f"DET-{saved.detection.id:04d}",
-                    detection_uuid=saved.detection.detection_uuid,
-                    bbox_xyxy=det.bbox_xyxy,
-                    registration_number=analyzed.validation.normalized_text,
+                elapsed_so_far = (time.perf_counter() - start) * 1000.0
+                saved = self._repository.save_detection(
+                    recognized_text=analyzed.validation.normalized_text or None,
                     raw_ocr_text=analyzed.best_ocr.raw_ocr_text,
                     detection_confidence=analyzed.confidence_eval.detection_confidence,
                     ocr_confidence=analyzed.confidence_eval.ocr_confidence,
                     heuristic_quality_score=analyzed.confidence_eval.heuristic_quality_score,
-                    heuristic_formula_note=analyzed.confidence_eval.heuristic_formula_note,
                     validation_status=analyzed.validation.validation_status.value,
-                    validation_notes=analyzed.validation.notes,
-                    review_status=saved.detection.review_status,
-                    is_low_confidence=analyzed.confidence_eval.is_low_confidence,
-                    ocr_variant_used=analyzed.best_ocr.variant_name,
-                    corrections_applied=analyzed.best_ocr.corrections_applied,
-                    is_duplicate=saved.is_duplicate,
+                    review_status=analyzed.confidence_eval.recommended_review_status.value,
+                    source_type="image",
+                    source_filename=safe_name,
+                    processing_duration_ms=round(elapsed_so_far, 2),
+                    model_version=batch_det.model_version,
+                    annotated_image_path=rel_annotated_path,
                     crop_image_path=rel_crop_path,
+                    batch_uuid=batch_uuid,
+                    duplicate_window_seconds=duplicate_window_seconds,
                 )
-            )
 
-        annotated_img = PlateDetector.draw_detections(
-            loaded.image, batch_det.detections, labels=draw_labels
-        )
-        cv2.imwrite(str(annotated_path), annotated_img)
+                display_text = analyzed.validation.normalized_text or "UNREADABLE"
+                draw_labels.append(f"{display_text} ({det.confidence:.2f})")
+                items.append(
+                    PlateRecognitionItem(
+                        detection_id=f"DET-{saved.detection.id:04d}",
+                        detection_uuid=saved.detection.detection_uuid,
+                        bbox_xyxy=det.bbox_xyxy,
+                        registration_number=analyzed.validation.normalized_text,
+                        raw_ocr_text=analyzed.best_ocr.raw_ocr_text,
+                        detection_confidence=analyzed.confidence_eval.detection_confidence,
+                        ocr_confidence=analyzed.confidence_eval.ocr_confidence,
+                        heuristic_quality_score=analyzed.confidence_eval.heuristic_quality_score,
+                        heuristic_formula_note=analyzed.confidence_eval.heuristic_formula_note,
+                        validation_status=analyzed.validation.validation_status.value,
+                        validation_notes=analyzed.validation.notes,
+                        review_status=saved.detection.review_status,
+                        is_low_confidence=analyzed.confidence_eval.is_low_confidence,
+                        ocr_variant_used=analyzed.best_ocr.variant_name,
+                        corrections_applied=analyzed.best_ocr.corrections_applied,
+                        is_duplicate=saved.is_duplicate,
+                        crop_image_path=rel_crop_path,
+                    )
+                )
+
+            annotated_img = PlateDetector.draw_detections(
+                loaded.image, batch_det.detections, labels=draw_labels
+            )
+            cv2.imwrite(str(annotated_path), annotated_img)
+        except DatabaseError as exc:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _logger.exception("Database error persisting image detections: %s", exc)
+            cleanup_file_safely(annotated_path)
+            for cf in created_crop_files:
+                cleanup_file_safely(cf)
+            return ImageRecognitionResponse(
+                status="error",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="image",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_image_path=None,
+                message="Failed to persist detection results due to a database error.",
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _logger.exception("Unexpected error during image pipeline: %s", exc)
+            cleanup_file_safely(annotated_path)
+            for cf in created_crop_files:
+                cleanup_file_safely(cf)
+            self._safe_log_stage("image_pipeline", "error", "Internal processing error.", batch_uuid)
+            return ImageRecognitionResponse(
+                status="error",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="image",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_image_path=None,
+                message="Image processing failed due to an unexpected internal error.",
+            )
 
         total_ms = round((time.perf_counter() - start) * 1000.0, 2)
         self._safe_log_stage(
@@ -779,57 +840,76 @@ class RecognitionService:
         video_start_utc = utc_now() - timedelta(seconds=render_summary.metadata.duration_sec)
         summaries: list[VideoPlateSummary] = []
 
-        for consensus in consensus_list:
-            rel_crop_path: str | None = None
-            if consensus.best_crop_image is not None:
-                crop_file = generate_uuid_filepath(
-                    crops_dir, "jpg", prefix=f"trk{consensus.track_id}"
-                )
-                cv2.imwrite(str(crop_file), consensus.best_crop_image)
-                rel_crop_path = crop_file.relative_to(root).as_posix()
+        try:
+            for consensus in consensus_list:
+                rel_crop_path: str | None = None
+                if consensus.best_crop_image is not None:
+                    crop_file = generate_uuid_filepath(
+                        crops_dir, "jpg", prefix=f"trk{consensus.track_id}"
+                    )
+                    cv2.imwrite(str(crop_file), consensus.best_crop_image)
+                    rel_crop_path = crop_file.relative_to(root).as_posix()
 
-            observed_at = video_start_utc + timedelta(seconds=consensus.first_seen_sec)
-            saved = self._repository.save_detection(
-                recognized_text=consensus.registration_number or None,
-                raw_ocr_text=consensus.raw_ocr_text,
-                detection_confidence=consensus.detection_confidence,
-                ocr_confidence=consensus.ocr_confidence,
-                heuristic_quality_score=consensus.heuristic_quality_score,
-                validation_status=consensus.validation_status,
-                review_status=consensus.review_status,
-                source_type="video",
-                source_filename=safe_name,
-                frame_timestamp_sec=consensus.first_seen_sec,
-                processing_duration_ms=render_summary.processing_time_ms,
-                model_version=model_version,
-                annotated_image_path=rel_video_path,
-                crop_image_path=rel_crop_path,
-                batch_uuid=batch_uuid,
-                duplicate_window_seconds=dup_window,
-                observed_at=observed_at,
-            )
-
-            summaries.append(
-                VideoPlateSummary(
-                    detection_id=f"DET-{saved.detection.id:04d}",
-                    detection_uuid=saved.detection.detection_uuid,
-                    track_id=consensus.track_id,
-                    registration_number=consensus.registration_number,
+                observed_at = video_start_utc + timedelta(seconds=consensus.first_seen_sec)
+                saved = self._repository.save_detection(
+                    recognized_text=consensus.registration_number or None,
                     raw_ocr_text=consensus.raw_ocr_text,
                     detection_confidence=consensus.detection_confidence,
                     ocr_confidence=consensus.ocr_confidence,
                     heuristic_quality_score=consensus.heuristic_quality_score,
-                    heuristic_formula_note=consensus.heuristic_formula_note,
                     validation_status=consensus.validation_status,
-                    validation_notes=consensus.validation_notes,
-                    review_status=saved.detection.review_status,
-                    is_low_confidence=consensus.is_low_confidence,
-                    first_seen_sec=consensus.first_seen_sec,
-                    last_seen_sec=consensus.last_seen_sec,
-                    frame_observations=consensus.observation_count,
-                    is_duplicate=saved.is_duplicate,
+                    review_status=consensus.review_status,
+                    source_type="video",
+                    source_filename=safe_name,
+                    frame_timestamp_sec=consensus.first_seen_sec,
+                    processing_duration_ms=render_summary.processing_time_ms,
+                    model_version=model_version,
+                    annotated_image_path=rel_video_path,
                     crop_image_path=rel_crop_path,
+                    batch_uuid=batch_uuid,
+                    duplicate_window_seconds=dup_window,
+                    observed_at=observed_at,
                 )
+
+                summaries.append(
+                    VideoPlateSummary(
+                        detection_id=f"DET-{saved.detection.id:04d}",
+                        detection_uuid=saved.detection.detection_uuid,
+                        track_id=consensus.track_id,
+                        registration_number=consensus.registration_number,
+                        raw_ocr_text=consensus.raw_ocr_text,
+                        detection_confidence=consensus.detection_confidence,
+                        ocr_confidence=consensus.ocr_confidence,
+                        heuristic_quality_score=consensus.heuristic_quality_score,
+                        heuristic_formula_note=consensus.heuristic_formula_note,
+                        validation_status=consensus.validation_status,
+                        validation_notes=consensus.validation_notes,
+                        review_status=saved.detection.review_status,
+                        is_low_confidence=consensus.is_low_confidence,
+                        first_seen_sec=consensus.first_seen_sec,
+                        last_seen_sec=consensus.last_seen_sec,
+                        frame_observations=consensus.observation_count,
+                        is_duplicate=saved.is_duplicate,
+                        crop_image_path=rel_crop_path,
+                    )
+                )
+        except DatabaseError as exc:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _logger.exception("Database error persisting video detections: %s", exc)
+            return VideoRecognitionResponse(
+                status="error",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="video",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_video_path=rel_video_path,
+                codec_used=render_summary.codec_used,
+                video_duration_sec=render_summary.metadata.duration_sec,
+                fps=render_summary.metadata.fps,
+                total_frames=render_summary.metadata.total_frames,
+                sampled_frames=render_summary.sampled_frames,
+                processing_fps=render_summary.processing_fps,
+                message="Failed to save video detection results due to a database error.",
             )
 
         total_ms = round((time.perf_counter() - start) * 1000.0, 2)

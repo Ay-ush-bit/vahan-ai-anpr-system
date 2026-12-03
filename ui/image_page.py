@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from src.database import DatabaseError
 from src.detection import ModelStatus
 from src.services import ImageRecognitionResponse, RecognitionService
 from src.utils import PathSecurityError, resolve_safe_path
@@ -101,15 +102,18 @@ def _render_result_details(
                     key=f"rev_text_{plate.detection_uuid}_{idx}",
                 )
                 if st.button("Save Review Decision", key=f"rev_btn_{plate.detection_uuid}_{idx}"):
-                    updated = service.update_review_status(
-                        detection_uuid=plate.detection_uuid,
-                        review_status=chosen_status,
-                        manual_correction=manual_text,
-                    )
-                    if updated is not None:
-                        st.success(f"Saved review status `{updated.review_status}`.")
-                    else:
-                        st.error("Detection record could not be updated.")
+                    try:
+                        updated = service.update_review_status(
+                            detection_uuid=plate.detection_uuid,
+                            review_status=chosen_status,
+                            manual_correction=manual_text,
+                        )
+                        if updated is not None:
+                            st.success(f"Saved review status `{updated.review_status}`.")
+                        else:
+                            st.error("Detection record could not be updated.")
+                    except DatabaseError:
+                        st.error("Could not persist manual review decision due to a database error.")
 
 
 def render_image_page(service: RecognitionService) -> None:

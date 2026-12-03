@@ -7,6 +7,7 @@ from datetime import datetime, time, timezone
 import pandas as pd
 import streamlit as st
 
+from src.database import DatabaseError
 from src.services import RecognitionService
 from src.validation import ReviewStatus, ValidationStatus
 
@@ -43,17 +44,21 @@ def render_history_page(service: RecognitionService) -> None:
         else None
     )
 
-    records = service.search_history(
-        plate_query=plate_query,
-        start_date=start_dt,
-        end_date=end_dt,
-        min_det_confidence=min_det_conf,
-        min_ocr_confidence=min_ocr_conf,
-        validation_statuses=selected_val or None,
-        review_statuses=selected_rev or None,
-        sort_desc=(sort_order == "Newest First"),
-        limit=250,
-    )
+    try:
+        records = service.search_history(
+            plate_query=plate_query,
+            start_date=start_dt,
+            end_date=end_dt,
+            min_det_confidence=min_det_conf,
+            min_ocr_confidence=min_ocr_conf,
+            validation_statuses=selected_val or None,
+            review_statuses=selected_rev or None,
+            sort_desc=(sort_order == "Newest First"),
+            limit=250,
+        )
+    except DatabaseError:
+        st.error("Unable to load detection history due to a local database error.")
+        return
 
     st.write(f"Showing **{len(records)}** detection record(s).")
 
