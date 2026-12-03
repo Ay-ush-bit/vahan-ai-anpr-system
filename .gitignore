@@ -1,0 +1,60 @@
+# Python & virtual environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ultralytics/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Local databases & logs
+data/
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# Model weights & training runs (never commit large binary weights or YOLO run artifacts)
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.engine
+!models/README.md
+runs/
+weights/
+
+# Datasets & sensitive vehicle media (keep private/licensed datasets local only)
+datasets/raw/
+datasets/samples/
+datasets/license_plates/images/
+datasets/license_plates/labels/
+datasets/license_plates/data.yaml
+datasets/ocr/images/
+datasets/ocr/annotations.csv
+!datasets/README.md
+
+# Runtime outputs & uploaded media
+outputs/annotated/*
+outputs/crops/*
+outputs/processed_videos/*
+outputs/debug/*
+outputs/temp/*
+!outputs/annotated/.gitkeep
+!outputs/crops/.gitkeep
+!outputs/processed_videos/.gitkeep
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

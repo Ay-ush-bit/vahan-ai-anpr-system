@@ -1,0 +1,30 @@
+# VahanAI - Pinned Dependencies (Verified on Python 3.11.17, Windows x64)
+#
+# GPU Users (NVIDIA CUDA): Install matching CUDA PyTorch wheels BEFORE installing
+# this file if CUDA acceleration is desired:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#
+# NumPy is pinned to 1.26.4 (<2.0) to ensure Windows C-API compatibility with EasyOCR 1.7.x.
+
+# Core Computer Vision & Deep Learning
+numpy==1.26.4
+torch==2.15.0
+torchvision==0.29.2
+ultralytics==8.4.226
+opencv-python==4.11.0.86
+easyocr==1.7.2
+lapx==0.13.1
+pillow==13.0.0
+
+# Web Dashboard & Visualization
+streamlit==1.68.0
+plotly==7.2.0
+pandas==3.0.6
+
+# Persistence & Configuration
+sqlalchemy==2.1.9
+python-dotenv==1.2.4
+pyyaml==6.0.4
+
+# Testing
+pytest==9.2.0
