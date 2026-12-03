@@ -4,10 +4,14 @@ from src.services.recognition_service import (
     ImageRecognitionResponse,
     PlateRecognitionItem,
     RecognitionService,
+    VideoPlateSummary,
+    VideoRecognitionResponse,
 )
 
 __all__ = [
     "ImageRecognitionResponse",
     "PlateRecognitionItem",
     "RecognitionService",
+    "VideoPlateSummary",
+    "VideoRecognitionResponse",
 ]

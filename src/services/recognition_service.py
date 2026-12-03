@@ -5,11 +5,12 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import cv2
+import numpy as np
 
 from src.database import (
     DashboardMetrics,
@@ -18,29 +19,51 @@ from src.database import (
     Detection,
     DetectionRepository,
 )
-from src.detection import ModelLoadResult, ModelStatus, PlateDetector, load_plate_model
+from src.database.models import utc_now
+from src.detection import (
+    ModelLoadResult,
+    ModelStatus,
+    PlateDetection,
+    PlateDetector,
+    load_plate_model,
+)
 from src.ocr import (
     BaseOCRReader,
     EasyOCRReader,
+    OCRCandidateResult,
     process_ocr_reading,
     select_best_ocr_candidate,
 )
 from src.processing import (
     ImageProcessingError,
+    VideoProcessingError,
     crop_plate,
     generate_preprocessing_variants,
     load_image_from_bytes,
+    process_video_file,
+)
+from src.tracking import (
+    IoUFallbackTracker,
+    TrackConsensusAggregator,
+    TrackObservation,
 )
 from src.utils import (
     AppConfig,
     FileValidationError,
+    cleanup_file_safely,
     ensure_runtime_directories,
     generate_uuid_filepath,
     get_logger,
     purge_expired_files,
     sanitize_display_filename,
+    validate_video_header,
 )
-from src.validation import PlateValidator, ReviewStatus
+from src.validation import (
+    ConfidenceEvaluation,
+    PlateValidationResult,
+    PlateValidator,
+    ReviewStatus,
+)
 
 _logger = get_logger(__name__)
 
@@ -95,6 +118,91 @@ class ImageRecognitionResponse:
             "processing_time_ms": round(self.processing_time_ms, 2),
             "source_type": self.source_type,
         }
+
+
+@dataclass(frozen=True)
+class VideoPlateSummary:
+    """Aggregated multi-frame track consensus result for one observed vehicle."""
+
+    detection_id: str
+    detection_uuid: str
+    track_id: int
+    registration_number: str
+    raw_ocr_text: str
+    detection_confidence: float
+    ocr_confidence: float
+    heuristic_quality_score: float
+    heuristic_formula_note: str
+    validation_status: str
+    validation_notes: str
+    review_status: str
+    is_low_confidence: bool
+    first_seen_sec: float
+    last_seen_sec: float
+    frame_observations: int
+    is_duplicate: bool
+    crop_image_path: str | None
+
+
+@dataclass(frozen=True)
+class VideoRecognitionResponse:
+    """Structured output matching the Section 18 video ANPR contract."""
+
+    status: str
+    batch_uuid: str
+    source_filename: str
+    source_type: str
+    processing_time_ms: float
+    annotated_video_path: str | None
+    codec_used: str
+    video_duration_sec: float
+    fps: float
+    total_frames: int
+    sampled_frames: int
+    processing_fps: float
+    detections: list[VideoPlateSummary] = field(default_factory=list)
+    message: str = ""
+
+    def to_contract_dict(self) -> dict[str, object]:
+        """Return structured summary conforming to the Section 18 video contract."""
+        return {
+            "status": self.status,
+            "source_type": self.source_type,
+            "annotated_video_path": self.annotated_video_path,
+            "unique_plate_observations": [
+                {
+                    "detection_id": item.detection_id,
+                    "track_id": item.track_id,
+                    "registration_number": item.registration_number,
+                    "raw_ocr_text": item.raw_ocr_text,
+                    "first_seen_sec": item.first_seen_sec,
+                    "last_seen_sec": item.last_seen_sec,
+                    "frame_observations": item.frame_observations,
+                    "detection_confidence": item.detection_confidence,
+                    "ocr_confidence": item.ocr_confidence,
+                    "validation_status": item.validation_status,
+                    "is_duplicate": item.is_duplicate,
+                }
+                for item in self.detections
+            ],
+            "processing_statistics": {
+                "processing_time_ms": round(self.processing_time_ms, 2),
+                "video_duration_sec": self.video_duration_sec,
+                "fps": self.fps,
+                "total_frames": self.total_frames,
+                "sampled_frames": self.sampled_frames,
+                "processing_fps": self.processing_fps,
+                "codec_used": self.codec_used,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class _AnalyzedCrop:
+    crop_image: np.ndarray
+    best_ocr: OCRCandidateResult
+    validation: PlateValidationResult
+    confidence_eval: ConfidenceEvaluation
 
 
 class RecognitionService:
@@ -171,7 +279,11 @@ class RecognitionService:
         """Return explicit model load status without exposing raw host internals."""
         return self._detector.load_result
 
-    def reload_detector(self, weights_override: str | None = None, device: str | None = None) -> ModelLoadResult:
+    def reload_detector(
+        self,
+        weights_override: str | None = None,
+        device: str | None = None,
+    ) -> ModelLoadResult:
         """Reload detector weights/device cleanly when settings change."""
         model_cfg = self._config.model
         if weights_override or device:
@@ -195,6 +307,60 @@ class RecognitionService:
             )
         return load_result
 
+    def _analyze_crop(
+        self,
+        frame_bgr: np.ndarray,
+        det: PlateDetection,
+        min_det_conf: float,
+        min_ocr_conf: float,
+        debug_prefix: str,
+    ) -> _AnalyzedCrop:
+        """Shared pipeline step: crop -> preprocess variants -> OCR -> format validation."""
+        crop = crop_plate(
+            frame_bgr,
+            det.bbox_xyxy,
+            padding_ratio=self._config.settings.processing.crop_padding_ratio,
+        )
+        debug_dir = self._config.project_root / self._config.settings.storage.debug_dir
+        variants = generate_preprocessing_variants(
+            crop,
+            settings=self._config.settings.processing,
+            enabled_variants=self._config.settings.ocr.candidate_variants,
+            debug_output_dir=debug_dir,
+            debug_prefix=debug_prefix,
+        )
+
+        candidates = []
+        for variant in variants:
+            reading = self._ocr_reader.read_text(variant.image, variant_name=variant.name)
+            candidates.append(
+                process_ocr_reading(
+                    reading,
+                    enable_position_aware_correction=(
+                        self._config.settings.ocr.enable_position_aware_correction
+                    ),
+                )
+            )
+
+        best_ocr = select_best_ocr_candidate(
+            candidates,
+            validator_fn=lambda txt: self._validator.validate(txt).is_valid_format,
+        )
+        validation = self._validator.validate(best_ocr.corrected_text)
+        conf_eval = self._validator.evaluate_confidence(
+            detection_confidence=det.confidence,
+            ocr_confidence=best_ocr.ocr_confidence,
+            validation=validation,
+            min_det_confidence=min_det_conf,
+            min_ocr_confidence=min_ocr_conf,
+        )
+        return _AnalyzedCrop(
+            crop_image=crop,
+            best_ocr=best_ocr,
+            validation=validation,
+            confidence_eval=conf_eval,
+        )
+
     def process_image_bytes(
         self,
         data: bytes,
@@ -208,7 +374,6 @@ class RecognitionService:
         batch_uuid = uuid.uuid4().hex
         safe_name = sanitize_display_filename(filename)
 
-        # 1. Media & magic-byte validation + OpenCV decode
         try:
             loaded = load_image_from_bytes(
                 data=data,
@@ -232,7 +397,6 @@ class RecognitionService:
                 message=str(exc),
             )
 
-        # 2. Check explicit model readiness
         if not self._detector.is_ready:
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             status_info = self._detector.load_result
@@ -255,7 +419,6 @@ class RecognitionService:
                 ),
             )
 
-        # 3. YOLO plate detection
         batch_det = self._detector.detect_image(
             loaded.image,
             conf_threshold=conf_threshold,
@@ -297,13 +460,12 @@ class RecognitionService:
                 message="No license plate detected above the configured confidence threshold.",
             )
 
-        # 4. Prepare storage paths using randomized UUIDs
         root = self._config.project_root
         crops_dir = root / self._config.settings.storage.crops_dir
         annotated_dir = root / self._config.settings.storage.annotated_dir
-        debug_dir = root / self._config.settings.storage.debug_dir
-
         annotated_path = generate_uuid_filepath(annotated_dir, "jpg", prefix="annotated")
+        rel_annotated_path = annotated_path.relative_to(root).as_posix()
+
         min_det_conf = (
             conf_threshold
             if conf_threshold is not None
@@ -315,66 +477,30 @@ class RecognitionService:
             else self._config.settings.ocr.min_confidence
         )
 
-        # 5. Process each detected plate: crop -> preprocess -> OCR -> validate -> persist
         items: list[PlateRecognitionItem] = []
         draw_labels: list[str] = []
 
         for idx, det in enumerate(batch_det.detections):
-            crop = crop_plate(
-                loaded.image,
-                det.bbox_xyxy,
-                padding_ratio=self._config.settings.processing.crop_padding_ratio,
-            )
-            crop_file = generate_uuid_filepath(crops_dir, "jpg", prefix=f"crop{idx}")
-            cv2.imwrite(str(crop_file), crop)
-            rel_crop_path = crop_file.relative_to(root).as_posix()
-
-            variants = generate_preprocessing_variants(
-                crop,
-                settings=self._config.settings.processing,
-                enabled_variants=self._config.settings.ocr.candidate_variants,
-                debug_output_dir=debug_dir,
+            analyzed = self._analyze_crop(
+                frame_bgr=loaded.image,
+                det=det,
+                min_det_conf=min_det_conf,
+                min_ocr_conf=min_ocr_conf,
                 debug_prefix=f"{batch_uuid[:8]}_{idx}",
             )
-
-            candidates = []
-            for variant in variants:
-                reading = self._ocr_reader.read_text(
-                    variant.image, variant_name=variant.name
-                )
-                candidates.append(
-                    process_ocr_reading(
-                        reading,
-                        enable_position_aware_correction=(
-                            self._config.settings.ocr.enable_position_aware_correction
-                        ),
-                    )
-                )
-
-            best_ocr = select_best_ocr_candidate(
-                candidates,
-                validator_fn=lambda txt: self._validator.validate(txt).is_valid_format,
-            )
-            validation = self._validator.validate(best_ocr.corrected_text)
-            conf_eval = self._validator.evaluate_confidence(
-                detection_confidence=det.confidence,
-                ocr_confidence=best_ocr.ocr_confidence,
-                validation=validation,
-                min_det_confidence=min_det_conf,
-                min_ocr_confidence=min_ocr_conf,
-            )
+            crop_file = generate_uuid_filepath(crops_dir, "jpg", prefix=f"crop{idx}")
+            cv2.imwrite(str(crop_file), analyzed.crop_image)
+            rel_crop_path = crop_file.relative_to(root).as_posix()
 
             elapsed_so_far = (time.perf_counter() - start) * 1000.0
-            rel_annotated_path = annotated_path.relative_to(root).as_posix()
-
             saved = self._repository.save_detection(
-                recognized_text=validation.normalized_text or None,
-                raw_ocr_text=best_ocr.raw_ocr_text,
-                detection_confidence=conf_eval.detection_confidence,
-                ocr_confidence=conf_eval.ocr_confidence,
-                heuristic_quality_score=conf_eval.heuristic_quality_score,
-                validation_status=validation.validation_status.value,
-                review_status=conf_eval.recommended_review_status.value,
+                recognized_text=analyzed.validation.normalized_text or None,
+                raw_ocr_text=analyzed.best_ocr.raw_ocr_text,
+                detection_confidence=analyzed.confidence_eval.detection_confidence,
+                ocr_confidence=analyzed.confidence_eval.ocr_confidence,
+                heuristic_quality_score=analyzed.confidence_eval.heuristic_quality_score,
+                validation_status=analyzed.validation.validation_status.value,
+                review_status=analyzed.confidence_eval.recommended_review_status.value,
                 source_type="image",
                 source_filename=safe_name,
                 processing_duration_ms=round(elapsed_so_far, 2),
@@ -385,25 +511,25 @@ class RecognitionService:
                 duplicate_window_seconds=duplicate_window_seconds,
             )
 
-            display_text = validation.normalized_text or "UNREADABLE"
+            display_text = analyzed.validation.normalized_text or "UNREADABLE"
             draw_labels.append(f"{display_text} ({det.confidence:.2f})")
             items.append(
                 PlateRecognitionItem(
                     detection_id=f"DET-{saved.detection.id:04d}",
                     detection_uuid=saved.detection.detection_uuid,
                     bbox_xyxy=det.bbox_xyxy,
-                    registration_number=validation.normalized_text,
-                    raw_ocr_text=best_ocr.raw_ocr_text,
-                    detection_confidence=conf_eval.detection_confidence,
-                    ocr_confidence=conf_eval.ocr_confidence,
-                    heuristic_quality_score=conf_eval.heuristic_quality_score,
-                    heuristic_formula_note=conf_eval.heuristic_formula_note,
-                    validation_status=validation.validation_status.value,
-                    validation_notes=validation.notes,
+                    registration_number=analyzed.validation.normalized_text,
+                    raw_ocr_text=analyzed.best_ocr.raw_ocr_text,
+                    detection_confidence=analyzed.confidence_eval.detection_confidence,
+                    ocr_confidence=analyzed.confidence_eval.ocr_confidence,
+                    heuristic_quality_score=analyzed.confidence_eval.heuristic_quality_score,
+                    heuristic_formula_note=analyzed.confidence_eval.heuristic_formula_note,
+                    validation_status=analyzed.validation.validation_status.value,
+                    validation_notes=analyzed.validation.notes,
                     review_status=saved.detection.review_status,
-                    is_low_confidence=conf_eval.is_low_confidence,
-                    ocr_variant_used=best_ocr.variant_name,
-                    corrections_applied=best_ocr.corrections_applied,
+                    is_low_confidence=analyzed.confidence_eval.is_low_confidence,
+                    ocr_variant_used=analyzed.best_ocr.variant_name,
+                    corrections_applied=analyzed.best_ocr.corrections_applied,
                     is_duplicate=saved.is_duplicate,
                     crop_image_path=rel_crop_path,
                 )
@@ -428,9 +554,312 @@ class RecognitionService:
             source_filename=safe_name,
             source_type="image",
             processing_time_ms=total_ms,
-            annotated_image_path=annotated_path.relative_to(root).as_posix(),
+            annotated_image_path=rel_annotated_path,
             plates=items,
             message=f"Detected {len(items)} plate(s).",
+        )
+
+    def process_video_bytes(
+        self,
+        data: bytes,
+        filename: str,
+        frame_stride: int | None = None,
+        conf_threshold: float | None = None,
+        ocr_threshold: float | None = None,
+        duplicate_window_seconds: int | None = None,
+        progress_callback: Callable[[float, int, int], None] | None = None,
+    ) -> VideoRecognitionResponse:
+        """Process uploaded video with frame sampling, tracking consensus, and DB dedup."""
+        start = time.perf_counter()
+        batch_uuid = uuid.uuid4().hex
+        safe_name = sanitize_display_filename(filename)
+
+        sec_cfg = self._config.settings.security
+        vid_cfg = self._config.settings.video
+
+        try:
+            media_info = validate_video_header(
+                header_bytes=data[:32],
+                total_size_bytes=len(data),
+                filename=safe_name,
+                max_size_mb=sec_cfg.max_video_size_mb,
+                allowed_extensions=sec_cfg.allowed_video_extensions,
+            )
+        except FileValidationError as exc:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            self._safe_log_stage("video_validation", "failed", str(exc), batch_uuid)
+            return VideoRecognitionResponse(
+                status="validation_error",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="video",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_video_path=None,
+                codec_used="",
+                video_duration_sec=0.0,
+                fps=0.0,
+                total_frames=0,
+                sampled_frames=0,
+                processing_fps=0.0,
+                message=str(exc),
+            )
+
+        if not self._detector.is_ready:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            status_info = self._detector.load_result
+            self._safe_log_stage(
+                "video_model_check",
+                status_info.status.value,
+                "Detection model weights unavailable.",
+                batch_uuid,
+            )
+            return VideoRecognitionResponse(
+                status="model_unavailable",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="video",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_video_path=None,
+                codec_used="",
+                video_duration_sec=0.0,
+                fps=0.0,
+                total_frames=0,
+                sampled_frames=0,
+                processing_fps=0.0,
+                message=(
+                    f"Plate detector unavailable ({status_info.status.value}). "
+                    "Add custom license plate weights under models/ and reload."
+                ),
+            )
+
+        root = self._config.project_root
+        temp_dir = root / self._config.settings.storage.temp_dir
+        out_vid_dir = root / self._config.settings.storage.processed_videos_dir
+        crops_dir = root / self._config.settings.storage.crops_dir
+
+        staged_input = generate_uuid_filepath(
+            temp_dir, media_info.extension, prefix="upload"
+        )
+        output_video = generate_uuid_filepath(out_vid_dir, "mp4", prefix="annotated")
+
+        stride = frame_stride if frame_stride is not None else vid_cfg.frame_stride
+        dup_window = (
+            duplicate_window_seconds
+            if duplicate_window_seconds is not None
+            else vid_cfg.duplicate_window_seconds
+        )
+        min_det_conf = (
+            conf_threshold
+            if conf_threshold is not None
+            else self._config.model.confidence_threshold
+        )
+        min_ocr_conf = (
+            ocr_threshold
+            if ocr_threshold is not None
+            else self._config.settings.ocr.min_confidence
+        )
+
+        iou_fallback = IoUFallbackTracker()
+        aggregator = TrackConsensusAggregator()
+        model_version = self._detector.load_result.model_version
+
+        def _on_sampled_frame(
+            frame_idx: int,
+            timestamp_sec: float,
+            frame_bgr: np.ndarray,
+        ) -> tuple[list[PlateDetection], list[str]]:
+            batch_det = self._detector.track_frame(
+                frame_bgr,
+                tracker_config=vid_cfg.tracker_config,
+                conf_threshold=min_det_conf,
+                iou_threshold=self._config.model.iou_threshold,
+                persist=True,
+            )
+            if not batch_det.success or not batch_det.detections:
+                return [], []
+
+            tracked_dets = iou_fallback.update(batch_det.detections)
+            frame_labels: list[str] = []
+
+            for idx, det in enumerate(tracked_dets):
+                tid = det.track_id if det.track_id is not None else (idx + 1)
+                analyzed = self._analyze_crop(
+                    frame_bgr=frame_bgr,
+                    det=det,
+                    min_det_conf=min_det_conf,
+                    min_ocr_conf=min_ocr_conf,
+                    debug_prefix=f"{batch_uuid[:8]}_f{frame_idx}_{idx}",
+                )
+                aggregator.add_observation(
+                    tid,
+                    TrackObservation(
+                        frame_index=frame_idx,
+                        timestamp_sec=timestamp_sec,
+                        bbox_xyxy=det.bbox_xyxy,
+                        detection_confidence=analyzed.confidence_eval.detection_confidence,
+                        raw_ocr_text=analyzed.best_ocr.raw_ocr_text,
+                        normalized_text=analyzed.validation.normalized_text,
+                        ocr_confidence=analyzed.confidence_eval.ocr_confidence,
+                        validation_status=analyzed.validation.validation_status,
+                        is_valid_format=analyzed.validation.is_valid_format,
+                        heuristic_quality_score=analyzed.confidence_eval.heuristic_quality_score,
+                        ocr_variant_used=analyzed.best_ocr.variant_name,
+                        corrections_applied=analyzed.best_ocr.corrections_applied,
+                        crop_image=analyzed.crop_image,
+                    ),
+                )
+                best_so_far = aggregator.get_best_label_so_far(tid) or "SCANNING"
+                frame_labels.append(f"#{tid} {best_so_far} ({det.confidence:.2f})")
+
+            return tracked_dets, frame_labels
+
+        try:
+            staged_input.write_bytes(data)
+            render_summary = process_video_file(
+                video_path=staged_input,
+                output_video_path=output_video,
+                on_sampled_frame=_on_sampled_frame,
+                frame_stride=stride,
+                codec_preference=vid_cfg.output_codec_preference,
+                max_size_mb=sec_cfg.max_video_size_mb,
+                allowed_extensions=sec_cfg.allowed_video_extensions,
+                progress_callback=progress_callback,
+            )
+        except (FileValidationError, VideoProcessingError, ValueError) as exc:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _logger.warning("Video processing rejected for '%s': %s", safe_name, exc)
+            self._safe_log_stage("video_processing", "failed", str(exc), batch_uuid)
+            cleanup_file_safely(output_video)
+            return VideoRecognitionResponse(
+                status="validation_error",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="video",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_video_path=None,
+                codec_used="",
+                video_duration_sec=0.0,
+                fps=0.0,
+                total_frames=0,
+                sampled_frames=0,
+                processing_fps=0.0,
+                message=str(exc),
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            _logger.exception("Unexpected video processing error for '%s': %s", safe_name, exc)
+            self._safe_log_stage("video_processing", "error", "Video processing error.", batch_uuid)
+            cleanup_file_safely(output_video)
+            return VideoRecognitionResponse(
+                status="error",
+                batch_uuid=batch_uuid,
+                source_filename=safe_name,
+                source_type="video",
+                processing_time_ms=round(elapsed_ms, 2),
+                annotated_video_path=None,
+                codec_used="",
+                video_duration_sec=0.0,
+                fps=0.0,
+                total_frames=0,
+                sampled_frames=0,
+                processing_fps=0.0,
+                message="Video processing failed due to an unexpected stream or inference error.",
+            )
+        finally:
+            if sec_cfg.delete_uploaded_temp_files:
+                cleanup_file_safely(staged_input)
+
+        rel_video_path = render_summary.output_path.relative_to(root).as_posix()
+        consensus_list = aggregator.finalize_all(
+            validator=self._validator,
+            min_det_confidence=min_det_conf,
+            min_ocr_confidence=min_ocr_conf,
+        )
+
+        video_start_utc = utc_now() - timedelta(seconds=render_summary.metadata.duration_sec)
+        summaries: list[VideoPlateSummary] = []
+
+        for consensus in consensus_list:
+            rel_crop_path: str | None = None
+            if consensus.best_crop_image is not None:
+                crop_file = generate_uuid_filepath(
+                    crops_dir, "jpg", prefix=f"trk{consensus.track_id}"
+                )
+                cv2.imwrite(str(crop_file), consensus.best_crop_image)
+                rel_crop_path = crop_file.relative_to(root).as_posix()
+
+            observed_at = video_start_utc + timedelta(seconds=consensus.first_seen_sec)
+            saved = self._repository.save_detection(
+                recognized_text=consensus.registration_number or None,
+                raw_ocr_text=consensus.raw_ocr_text,
+                detection_confidence=consensus.detection_confidence,
+                ocr_confidence=consensus.ocr_confidence,
+                heuristic_quality_score=consensus.heuristic_quality_score,
+                validation_status=consensus.validation_status,
+                review_status=consensus.review_status,
+                source_type="video",
+                source_filename=safe_name,
+                frame_timestamp_sec=consensus.first_seen_sec,
+                processing_duration_ms=render_summary.processing_time_ms,
+                model_version=model_version,
+                annotated_image_path=rel_video_path,
+                crop_image_path=rel_crop_path,
+                batch_uuid=batch_uuid,
+                duplicate_window_seconds=dup_window,
+                observed_at=observed_at,
+            )
+
+            summaries.append(
+                VideoPlateSummary(
+                    detection_id=f"DET-{saved.detection.id:04d}",
+                    detection_uuid=saved.detection.detection_uuid,
+                    track_id=consensus.track_id,
+                    registration_number=consensus.registration_number,
+                    raw_ocr_text=consensus.raw_ocr_text,
+                    detection_confidence=consensus.detection_confidence,
+                    ocr_confidence=consensus.ocr_confidence,
+                    heuristic_quality_score=consensus.heuristic_quality_score,
+                    heuristic_formula_note=consensus.heuristic_formula_note,
+                    validation_status=consensus.validation_status,
+                    validation_notes=consensus.validation_notes,
+                    review_status=saved.detection.review_status,
+                    is_low_confidence=consensus.is_low_confidence,
+                    first_seen_sec=consensus.first_seen_sec,
+                    last_seen_sec=consensus.last_seen_sec,
+                    frame_observations=consensus.observation_count,
+                    is_duplicate=saved.is_duplicate,
+                    crop_image_path=rel_crop_path,
+                )
+            )
+
+        total_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        status_str = "success" if summaries else "no_plates_detected"
+        self._safe_log_stage(
+            "video_pipeline",
+            status_str,
+            f"Video '{safe_name}' processed ({len(summaries)} track(s), {render_summary.sampled_frames} sampled frames).",
+            batch_uuid,
+        )
+
+        return VideoRecognitionResponse(
+            status=status_str,
+            batch_uuid=batch_uuid,
+            source_filename=safe_name,
+            source_type="video",
+            processing_time_ms=total_ms,
+            annotated_video_path=rel_video_path,
+            codec_used=render_summary.codec_used,
+            video_duration_sec=render_summary.metadata.duration_sec,
+            fps=render_summary.metadata.fps,
+            total_frames=render_summary.metadata.total_frames,
+            sampled_frames=render_summary.sampled_frames,
+            processing_fps=render_summary.processing_fps,
+            detections=summaries,
+            message=(
+                f"Detected {len(summaries)} tracked plate(s)."
+                if summaries
+                else "No license plates detected across sampled video frames."
+            ),
         )
 
     def _safe_log_stage(
