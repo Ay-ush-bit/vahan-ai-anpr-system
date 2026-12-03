@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from src.database import DatabaseManager, DetectionRepository
+from src.database import DatabaseError, DatabaseManager, DetectionRepository
 from src.detection import ModelLoadResult, ModelStatus, PlateDetector
 from src.ocr import BaseOCRReader, OCRBlock, OCRReading
 from src.services import RecognitionService
@@ -200,6 +200,13 @@ def test_service_handles_missing_weights_no_plates_and_invalid_media(tmp_path: P
     try:
         res_missing = svc_missing.process_image_bytes(payload, "car.jpg")
         assert res_missing.status == "model_unavailable"
+        # Ensure host directory paths are not leaked in user-facing status messages
+        assert str(tmp_path) not in svc_missing.get_model_status().message
+        assert str(tmp_path) not in res_missing.message
+
+        blocked_reload = svc_missing.reload_detector(weights_override="../../outside.pt")
+        assert blocked_reload.status == ModelStatus.LOAD_ERROR
+        assert "blocked" in blocked_reload.message.lower()
     finally:
         db1.dispose()
 
@@ -213,6 +220,33 @@ def test_service_handles_missing_weights_no_plates_and_invalid_media(tmp_path: P
         assert res_bad.status == "validation_error"
     finally:
         db2.dispose()
+
+
+def test_service_handles_empty_ocr_and_database_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty OCR persists cleanly as Needs Correction; DB errors clean up orphan files."""
+    payload = _build_test_image_bytes()
+    svc_blank_ocr, db_ok = _make_isolated_service(tmp_path / "m3", ready=True, ocr_text="")
+    try:
+        res_blank = svc_blank_ocr.process_image_bytes(payload, "blurry.jpg")
+        assert res_blank.status == "success"
+        assert res_blank.plates[0].registration_number == ""
+        assert res_blank.plates[0].validation_status == "empty_ocr"
+        assert res_blank.plates[0].review_status == "Needs Correction"
+
+        # Simulate DB failure on save_detection -> returns sanitized error & cleans files
+        def _fail_db(*args, **kwargs):  # noqa: ANN002, ANN003
+            raise DatabaseError("sqlite disk full at C:/internal/secret.db")
+
+        monkeypatch.setattr(svc_blank_ocr.repository, "save_detection", _fail_db)
+        res_db_err = svc_blank_ocr.process_image_bytes(payload, "car_fail.jpg")
+        assert res_db_err.status == "error"
+        assert "database error" in res_db_err.message.lower()
+        assert "secret.db" not in res_db_err.message
+    finally:
+        db_ok.dispose()
 
 
 def test_streamlit_app_boots_and_navigates_cleanly(
