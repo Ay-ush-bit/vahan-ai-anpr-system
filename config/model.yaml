@@ -1,0 +1,25 @@
+# YOLO License Plate Detection Model Configuration
+# NOTE: Custom or plate-specific weights are required. Generic COCO weights
+# (e.g., yolov8n.pt) detect vehicles, NOT number plates, and are never substituted silently.
+
+model_type: "yolov8"
+model_name: "vahanai_plate_detector"
+model_version: "0.1.0-unconfigured"
+
+# Primary trained/fine-tuned plate weights path
+weights_path: "models/yolo_plate_best.pt"
+
+# Optional open-licensed baseline plate detector weights before Phase 5 fine-tuning
+fallback_weights_path: "models/yolo_plate_baseline.pt"
+
+# Security/accuracy safeguard: must remain false
+allow_coco_fallback: false
+
+# Inference hyperparameters
+confidence_threshold: 0.35
+iou_threshold: 0.45
+imgsz: 640
+max_detections: 10
+
+# Execution device: "auto" (uses CUDA GPU if available, otherwise CPU), "cpu", or "cuda:0"
+device: "auto"

@@ -1,0 +1,78 @@
+# VahanAI Application Settings Configuration
+
+app:
+  name: "VahanAI - Indian Vehicle ANPR System"
+  environment: "development"
+  log_level: "INFO"
+  log_dir: "logs"
+  log_file: "vahanai.log"
+  log_max_bytes: 5242880   # 5 MB
+  log_backup_count: 3
+
+security:
+  allowed_image_extensions:
+    - "jpg"
+    - "jpeg"
+    - "png"
+  allowed_video_extensions:
+    - "mp4"
+    - "avi"
+    - "mov"
+  max_image_size_mb: 10
+  max_video_size_mb: 100
+  max_image_width: 4096
+  max_image_height: 4096
+  retention_days: 30
+  delete_uploaded_temp_files: true
+
+processing:
+  crop_padding_ratio: 0.08
+  min_plate_width_px: 160
+  clahe_clip_limit: 2.0
+  clahe_tile_grid_size: [8, 8]
+  bilateral_d: 9
+  bilateral_sigma_color: 75
+  bilateral_sigma_space: 75
+  enable_perspective_correction: true
+  enable_adaptive_threshold_candidate: true
+  debug_save_intermediates: false
+
+ocr:
+  engine: "easyocr"
+  languages: ["en"]
+  allowlist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  min_confidence: 0.45
+  enable_position_aware_correction: true
+  candidate_variants:
+    - "original_crop"
+    - "upscaled_bicubic"
+    - "gray_clahe"
+    - "bilateral_clahe"
+    - "adaptive_threshold"
+
+validation:
+  strict_state_code_check: true
+  enable_bh_series: true
+  enable_diplomatic: true
+  enable_defence_candidate: true
+  low_confidence_review_threshold: 0.60
+
+video:
+  frame_stride: 3
+  tracker_type: "bytetrack"
+  tracker_config: "bytetrack.yaml"
+  duplicate_window_seconds: 30
+  output_codec_preference:
+    - "avc1"
+    - "mp4v"
+
+database:
+  sqlite_path: "data/vahanai.db"
+  echo_sql: false
+
+storage:
+  annotated_dir: "outputs/annotated"
+  crops_dir: "outputs/crops"
+  processed_videos_dir: "outputs/processed_videos"
+  debug_dir: "outputs/debug"
+  temp_dir: "outputs/temp"
