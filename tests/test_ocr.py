@@ -58,6 +58,36 @@ def test_easyocr_reader_loads_once_and_sorts_double_line_plate() -> None:
     assert r2.variant_name == "gray_clahe"
 
 
+def test_easyocr_reader_thread_safe_single_init() -> None:
+    """Concurrent threads initialize EasyOCR reader exactly once without racing."""
+    import concurrent.futures
+    import time
+
+    init_calls = 0
+
+    class _SlowReader:
+        def readtext(self, image, allowlist=None, detail=1, paragraph=False):  # noqa: ANN001
+            return [([[0, 0], [10, 0], [10, 10], [0, 10]], "DL12AB1234", 0.95)]
+
+    def _slow_factory(langs: list[str], gpu: bool = False) -> _SlowReader:
+        nonlocal init_calls
+        time.sleep(0.05)
+        init_calls += 1
+        return _SlowReader()
+
+    reader = EasyOCRReader(
+        settings=_sample_ocr_settings(),
+        device="cpu",
+        reader_factory=_slow_factory,
+    )
+    img = np.zeros((40, 100, 3), dtype=np.uint8)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: reader.read_text(img), range(4)))
+
+    assert init_calls == 1
+    assert all(res.raw_text == "DL12AB1234" for res in results)
+
+
 def test_easyocr_reader_handles_empty_and_error_cases() -> None:
     """Returns empty OCRReading on blank/unreadable images or engine errors."""
 

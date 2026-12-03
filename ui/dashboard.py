@@ -65,7 +65,7 @@ def render_home_dashboard(service: RecognitionService) -> None:
                 text_auto=True,
             )
             fig_val.update_layout(showlegend=False, margin=dict(t=20, b=20, l=10, r=10))
-            st.plotly_chart(fig_val, use_container_width=True)
+            st.plotly_chart(fig_val, width="stretch")
         else:
             st.info("No detections recorded yet. Run an image recognition check to populate analytics.")
 
@@ -80,7 +80,7 @@ def render_home_dashboard(service: RecognitionService) -> None:
                 markers=True,
             )
             fig_daily.update_layout(margin=dict(t=20, b=20, l=10, r=10))
-            st.plotly_chart(fig_daily, use_container_width=True)
+            st.plotly_chart(fig_daily, width="stretch")
         else:
             st.info("No historical detection activity recorded yet.")
 
@@ -102,6 +102,6 @@ def render_home_dashboard(service: RecognitionService) -> None:
             }
             for row in metrics.recent_detections
         ]
-        st.dataframe(pd.DataFrame(recent_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(recent_rows), width="stretch", hide_index=True)
     else:
         st.info("Recent activity will appear here after your first detection.")

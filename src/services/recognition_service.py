@@ -277,6 +277,10 @@ class RecognitionService:
     def repository(self) -> DetectionRepository:
         return self._repository
 
+    def close(self) -> None:
+        """Release underlying database connection pool cleanly."""
+        self._repository.close()
+
     def get_model_status(self) -> ModelLoadResult:
         """Return explicit model load status without exposing raw host internals."""
         return self._detector.load_result

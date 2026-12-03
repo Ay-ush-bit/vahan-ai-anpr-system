@@ -58,6 +58,10 @@ class DetectionRepository:
     def __init__(self, db_manager: DatabaseManager) -> None:
         self._db = db_manager
 
+    def close(self) -> None:
+        """Dispose underlying SQLAlchemy database engine."""
+        self._db.dispose()
+
     def register_model_metadata(
         self,
         model_name: str,

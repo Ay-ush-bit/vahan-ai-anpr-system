@@ -42,7 +42,7 @@ def _render_result_details(
             annotated_abs = resolve_safe_path(root, response.annotated_image_path)
             if annotated_abs.is_file():
                 st.subheader("Annotated Detection Output")
-                st.image(str(annotated_abs), use_container_width=True)
+                st.image(str(annotated_abs), width="stretch")
         except PathSecurityError:
             st.warning("Annotated image path could not be displayed safely.")
 
@@ -55,7 +55,7 @@ def _render_result_details(
                 try:
                     crop_abs = resolve_safe_path(root, plate.crop_image_path)
                     if crop_abs.is_file():
-                        st.image(str(crop_abs), caption="Cropped Plate Region", use_container_width=True)
+                        st.image(str(crop_abs), caption="Cropped Plate Region", width="stretch")
                 except PathSecurityError:
                     st.caption("Crop preview unavailable.")
 
@@ -142,7 +142,7 @@ def render_image_page(service: RecognitionService) -> None:
     preview_col, action_col = st.columns([2, 1])
     with preview_col:
         st.subheader("Original Image Preview")
-        st.image(payload, caption=uploaded.name, use_container_width=True)
+        st.image(payload, caption=uploaded.name, width="stretch")
     with action_col:
         st.subheader("Active Inference Settings")
         det_thresh = float(st.session_state.get("det_conf_threshold", service.config.model.confidence_threshold))
@@ -151,7 +151,7 @@ def render_image_page(service: RecognitionService) -> None:
         st.write(f"- Detection Threshold: `{det_thresh:.2f}`")
         st.write(f"- OCR Threshold: `{ocr_thresh:.2f}`")
         st.write(f"- Duplicate Window: `{dup_window}s`")
-        run_clicked = st.button("Run Plate Recognition", type="primary", use_container_width=True)
+        run_clicked = st.button("Run Plate Recognition", type="primary", width="stretch")
 
     if run_clicked:
         with st.spinner("Running YOLO plate detection and EasyOCR..."):

@@ -86,7 +86,7 @@ def render_history_page(service: RecognitionService) -> None:
             for row in records
         ]
     )
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.dataframe(df, width="stretch", hide_index=True)
 
     csv_payload = service.export_history_csv(records)
     st.download_button(

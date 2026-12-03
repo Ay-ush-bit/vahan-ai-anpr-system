@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -14,6 +15,7 @@ from src.utils.config_loader import OCRSettings
 from src.utils.logger import get_logger
 
 _logger = get_logger(__name__)
+_EASYOCR_INIT_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -146,26 +148,35 @@ class EasyOCRReader(BaseOCRReader):
         if self._reader is not None:
             return self._reader
 
-        use_gpu = self._use_gpu()
-        languages = list(self._settings.languages)
+        with _EASYOCR_INIT_LOCK:
+            if self._reader is not None:
+                return self._reader
 
-        if self._reader_factory is not None:
-            self._reader = self._reader_factory(languages, gpu=use_gpu)
-        else:
-            import easyocr
+            use_gpu = self._use_gpu()
+            languages = list(self._settings.languages)
 
-            kwargs: dict[str, Any] = {"gpu": use_gpu}
-            if self._model_storage_directory is not None:
-                Path(self._model_storage_directory).mkdir(parents=True, exist_ok=True)
-                kwargs["model_storage_directory"] = self._model_storage_directory
-            self._reader = easyocr.Reader(languages, **kwargs)
+            if self._reader_factory is not None:
+                reader_instance = self._reader_factory(languages, gpu=use_gpu)
+            else:
+                import easyocr
 
-        _logger.info(
-            "Initialized EasyOCR reader once (languages=%s, gpu=%s).",
-            languages,
-            use_gpu,
-        )
-        return self._reader
+                kwargs: dict[str, Any] = {"gpu": use_gpu}
+                if self._model_storage_directory is not None:
+                    storage_path = Path(self._model_storage_directory)
+                    storage_path.mkdir(parents=True, exist_ok=True)
+                    user_net_dir = storage_path / "user_network"
+                    user_net_dir.mkdir(parents=True, exist_ok=True)
+                    kwargs["model_storage_directory"] = str(storage_path)
+                    kwargs["user_network_directory"] = str(user_net_dir)
+                reader_instance = easyocr.Reader(languages, **kwargs)
+
+            self._reader = reader_instance
+            _logger.info(
+                "Initialized EasyOCR reader once (languages=%s, gpu=%s).",
+                languages,
+                use_gpu,
+            )
+            return self._reader
 
     def read_text(
         self,

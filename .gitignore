@@ -29,6 +29,7 @@ models/*.pt
 models/*.pth
 models/*.onnx
 models/*.engine
+models/.easyocr/
 !models/README.md
 runs/
 weights/

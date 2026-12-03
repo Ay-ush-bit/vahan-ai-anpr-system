@@ -77,7 +77,7 @@ def _render_video_results(
         }
         for item in response.detections
     ]
-    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
 
     for idx, item in enumerate(response.detections):
         with st.expander(
@@ -90,7 +90,7 @@ def _render_video_results(
                     try:
                         crop_abs = resolve_safe_path(root, item.crop_image_path)
                         if crop_abs.is_file():
-                            st.image(str(crop_abs), caption="Representative Crop", use_container_width=True)
+                            st.image(str(crop_abs), caption="Representative Crop", width="stretch")
                     except PathSecurityError:
                         st.caption("Crop unavailable.")
             with c_right:
